@@ -176,6 +176,28 @@ pnpm e2e:update    # regenerate the reference images after an intended visual ch
 pnpm fmt           # biome auto-fix (local convenience, not in CI)
 ```
 
+## Benchmarks
+
+`web/bench/` times the WASM the app ships: `compute_band` on six views in both
+Fields, a short pan, and `colorize` on a 2.5M-pixel frame in every
+normalisation mode. (`cargo bench` times the kernels natively.) From `web/`:
+
+```sh
+pnpm bench                          # in Node, one thread
+pnpm bench:browser                  # in headless Chromium: 1 thread, the app's pool, every core
+pnpm bench:browser --threads 1,2,4  # or the thread counts you name
+
+# Before and after a change, on an otherwise idle machine:
+pnpm bench --json before.json
+pnpm bench --compare before.json
+```
+
+Compare the `min ms` column, as `--compare` does: other work on the machine
+only ever makes a sample slower. A `*` marks a change of more than 5%. Run the
+same build twice first to see how far your machine's numbers move by
+themselves: a run on every core has none to spare for anything else, so even
+light work beside it can cost 10%. Nothing here runs in CI, and a slower result fails nothing.
+
 ## Releases
 
 Two version identifiers serve two audiences:

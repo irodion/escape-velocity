@@ -1,0 +1,116 @@
+/**
+ * The benchmark's timing loop, shared by the Node script (`node.ts`) and the
+ * browser worker (`worker.ts`). It takes the WASM module as an argument, so it
+ * runs wherever that module is loaded and can be tested with a fake one.
+ */
+import type { FieldName, FractalMode, NormalisationName } from '../src/settings.ts'
+import { fieldEnum, kindEnum, modeEnum, paletteEnum } from '../src/wasm-enums.ts'
+import { planBands } from '../src/worker/handler.ts'
+import type * as Glue from '../wasm/fractal_wasm.js'
+
+export type BenchWasm = Pick<typeof Glue, 'Viewport' | 'compute_band' | 'colorize'>
+
+/** A frame to compute: a view, its size, and everything the kernel needs. */
+export interface ComputeCase {
+  readonly name: string
+  readonly re: number
+  readonly im: number
+  readonly zoom: number
+  readonly width: number
+  readonly height: number
+  readonly maxIter: number
+  readonly kind: FractalMode
+  readonly cRe: number
+  readonly cIm: number
+  readonly field: FieldName
+  /**
+   * Whole pixels to pan the view by. The case then times only the panned
+   * frame, computed over the unpanned one: the shift and the exposed strips.
+   */
+  readonly panBy?: { readonly dx: number; readonly dy: number }
+}
+
+export interface BenchOptions {
+  readonly compute: readonly ComputeCase[]
+  /** Colour `frame` in each of `modes`; computing the frame is not timed. */
+  readonly colour?: { readonly frame: ComputeCase; readonly modes: readonly NormalisationName[] }
+  /**
+   * How often to go through every case. Interference on a shared machine comes
+   * in bursts, so each case's samples are spread over the whole run rather
+   * than taken in one go.
+   */
+  readonly rounds: number
+  /** Sample a case in each round until its samples add up to this long. */
+  readonly budgetMs: number
+  /** The clock; tests replace it. */
+  readonly now?: () => number
+}
+
+/** Every sample taken, in milliseconds, by case name. */
+export type Samples = Record<string, number[]>
+
+/**
+ * A tiny frame far from every view, computed before each sample. Without it
+ * the kernel would see the frame it already holds, treat it as a pan by zero
+ * pixels (#170) and compute nothing.
+ */
+const DECOY = { re: 0, im: 9, zoom: 1, width: 8, height: 8, maxIter: 1 }
+
+/** The app's default palette. Every palette costs the same: a table lookup. */
+const PALETTE = paletteEnum('viridis')
+
+export function runBench(wasm: BenchWasm, options: BenchOptions): Samples {
+  const now = options.now ?? (() => performance.now())
+  const samples: Samples = {}
+  for (let round = 0; round < options.rounds; round += 1) {
+    for (const view of options.compute) {
+      const before = view.panBy ? { ...view, panBy: undefined } : { ...view, ...DECOY }
+      sample(view.name, () => {
+        timeFrame(wasm, before, now)
+        return timeFrame(wasm, view, now)
+      })
+    }
+    if (options.colour) {
+      timeFrame(wasm, options.colour.frame, now)
+      for (const mode of options.colour.modes) {
+        sample(`colour ${mode}`, () => {
+          const start = now()
+          wasm.colorize(PALETTE, modeEnum(mode))
+          return now() - start
+        })
+      }
+    }
+  }
+  return samples
+
+  /** Take samples of one case until they add up to the round's budget. */
+  function sample(name: string, takeMs: () => number): void {
+    samples[name] ??= []
+    let spentMs = 0
+    do {
+      const ms = takeMs()
+      samples[name].push(ms)
+      spentMs += ms
+    } while (spentMs < options.budgetMs)
+  }
+}
+
+/** Compute one frame in the app's own bands, timing only the WASM calls. */
+function timeFrame(wasm: BenchWasm, view: ComputeCase, now: () => number): number {
+  let viewport = new wasm.Viewport(view.re, view.im, view.zoom, view.width, view.height)
+  if (view.panBy) {
+    const unpanned = viewport
+    viewport = unpanned.pan_by_pixels(view.panBy.dx, view.panBy.dy)
+    unpanned.free()
+  }
+  const bands = planBands(view.height)
+  const kind = kindEnum(view.kind)
+  const field = fieldEnum(view.field)
+  const start = now()
+  for (const [y0, y1] of bands) {
+    wasm.compute_band(viewport, view.maxIter, kind, view.cRe, view.cIm, field, y0, y1)
+  }
+  const ms = now() - start
+  viewport.free()
+  return ms
+}
