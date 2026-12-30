@@ -5,8 +5,13 @@ import { type BenchWasm, type ComputeCase, runBench } from './harness.ts'
  * A stand-in for the WASM module with its own clock: every call costs a known
  * time, so a sample's value says exactly which calls were inside the timer.
  */
-function fakeWasm(): { wasm: BenchWasm; now: () => number; calls: string[] } {
+function fakeWasm({ firstColorizeMs = 7 } = {}): {
+  wasm: BenchWasm
+  now: () => number
+  calls: string[]
+} {
   let clock = 0
+  let colorizeMs = firstColorizeMs
   const calls: string[] = []
   class Viewport {
     constructor(
@@ -33,7 +38,8 @@ function fakeWasm(): { wasm: BenchWasm; now: () => number; calls: string[] } {
       calls.push(`compute re=${vp.re} ${vp.w}x${vp.h} it=${maxIter} [${y0},${y1})`)
     },
     colorize: (_palette: number, mode: number) => {
-      clock += 7
+      clock += colorizeMs
+      colorizeMs = 7
       calls.push(`colorize mode=${mode}`)
       return 0
     },
@@ -67,10 +73,18 @@ describe('runBench', () => {
     expect(samples).toEqual({ view: [24, 24] })
   })
 
+  it('discards a first round, which runs cold', () => {
+    const { wasm, now } = fakeWasm({ firstColorizeMs: 100 })
+    const colour = { frame: VIEW, modes: ['cycled'] } as const
+    const samples = runBench(wasm, { compute: [], colour, rounds: 2, budgetMs: 1, now })
+    expect(samples).toEqual({ 'colour cycled': [7, 7] })
+  })
+
   it('computes another frame before each sample, so none is a free repeat of the last', () => {
     // compute_band reuses the frame it holds when the view hasn't moved (#170).
     const { wasm, now, calls } = fakeWasm()
-    runBench(wasm, { compute: [VIEW], rounds: 2, budgetMs: 1, now })
+    // The warm-up round and one more.
+    runBench(wasm, { compute: [VIEW], rounds: 1, budgetMs: 1, now })
     const frames = framesIn(calls)
     expect(frames).toHaveLength(4)
     expect(frames[1]).toBe('compute re=-0.5 40x24 it=256')
@@ -101,9 +115,10 @@ describe('runBench', () => {
   it('times colorize alone in each mode, over a frame it computes untimed', () => {
     const { wasm, now, calls } = fakeWasm()
     const colour = { frame: VIEW, modes: ['cycled', 'clamped'] } as const
-    const samples = runBench(wasm, { compute: [], colour, rounds: 2, budgetMs: 1, now })
-    expect(samples).toEqual({ 'colour cycled': [7, 7], 'colour clamped': [7, 7] })
-    // The enum values from fractal-wasm: Cycled = 0, Clamped = 5.
+    const samples = runBench(wasm, { compute: [], colour, rounds: 1, budgetMs: 1, now })
+    expect(samples).toEqual({ 'colour cycled': [7], 'colour clamped': [7] })
+    // The warm-up round and one more. The enum values from fractal-wasm:
+    // Cycled = 0, Clamped = 5.
     expect(calls.filter((call) => call.startsWith('colorize'))).toEqual([
       'colorize mode=0',
       'colorize mode=5',

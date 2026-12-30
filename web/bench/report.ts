@@ -53,8 +53,9 @@ export function formatRun(run: RunResult, before?: RunResult): string {
 
 function formatChange(minMs: number, beforeMs: number | undefined): string {
   if (beforeMs === undefined) return `${'-'.padStart(11)}${'new'.padStart(9)}`
-  const percent = (minMs / beforeMs - 1) * 100
-  const sign = percent < 0 ? '' : '+'
-  const mark = Math.abs(percent) > AGREEMENT_PERCENT ? ' *' : ''
-  return `${beforeMs.toFixed(2).padStart(11)}${`${sign}${percent.toFixed(1)}%`.padStart(9)}${mark}`
+  const percent = ((minMs / beforeMs - 1) * 100).toFixed(1)
+  const sign = percent.startsWith('-') ? '' : '+'
+  // Judge the figure as printed, so a line showing 5.0% is never marked.
+  const mark = Math.abs(Number(percent)) > AGREEMENT_PERCENT ? ' *' : ''
+  return `${beforeMs.toFixed(2).padStart(11)}${`${sign}${percent}%`.padStart(9)}${mark}`
 }

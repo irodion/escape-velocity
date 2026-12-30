@@ -37,7 +37,7 @@ export interface BenchOptions {
   /**
    * How often to go through every case. Interference on a shared machine comes
    * in bursts, so each case's samples are spread over the whole run rather
-   * than taken in one go.
+   * than taken in one go. A warm-up round, not counted here, comes first.
    */
   readonly rounds: number
   /** Sample a case in each round until its samples add up to this long. */
@@ -61,8 +61,11 @@ const PALETTE = paletteEnum('viridis')
 
 export function runBench(wasm: BenchWasm, options: BenchOptions): Samples {
   const now = options.now ?? (() => performance.now())
-  const samples: Samples = {}
-  for (let round = 0; round < options.rounds; round += 1) {
+  let samples: Samples = {}
+  for (let round = 0; round <= options.rounds; round += 1) {
+    // Round 0 is a warm-up: it runs while the engine still optimises the WASM
+    // and the buffers' memory is touched for the first time. Drop its samples.
+    if (round === 1) samples = {}
     for (const view of options.compute) {
       const before = view.panBy ? { ...view, panBy: undefined } : { ...view, ...DECOY }
       sample(view.name, () => {
@@ -72,10 +75,11 @@ export function runBench(wasm: BenchWasm, options: BenchOptions): Samples {
     }
     if (options.colour) {
       timeFrame(wasm, options.colour.frame, now)
-      for (const mode of options.colour.modes) {
-        sample(`colour ${mode}`, () => {
+      for (const name of options.colour.modes) {
+        const mode = modeEnum(name)
+        sample(`colour ${name}`, () => {
           const start = now()
-          wasm.colorize(PALETTE, modeEnum(mode))
+          wasm.colorize(PALETTE, mode)
           return now() - start
         })
       }
