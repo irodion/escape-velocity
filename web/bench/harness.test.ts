@@ -9,17 +9,13 @@ function fakeWasm(): { wasm: BenchWasm; now: () => number; calls: string[] } {
   let clock = 0
   const calls: string[] = []
   class Viewport {
-    readonly re: number
-    readonly im: number
-    readonly zoom: number
-    readonly w: number
-    readonly h: number
-    constructor(re: number, im: number, zoom: number, w: number, h: number) {
-      this.re = re
-      this.im = im
-      this.zoom = zoom
-      this.w = w
-      this.h = h
+    constructor(
+      readonly re: number,
+      readonly im: number,
+      readonly zoom: number,
+      readonly w: number,
+      readonly h: number,
+    ) {
       clock += 1000
     }
     pan_by_pixels(dx: number, dy: number): Viewport {
@@ -44,6 +40,10 @@ function fakeWasm(): { wasm: BenchWasm; now: () => number; calls: string[] } {
   } as unknown as BenchWasm
   return { wasm, now: () => clock, calls }
 }
+
+/** The frames computed, one entry each: their first bands, without the rows. */
+const framesIn = (calls: string[]): string[] =>
+  calls.filter((call) => call.includes('[0,')).map((call) => call.split(' [')[0])
 
 const VIEW: ComputeCase = {
   name: 'view',
@@ -71,7 +71,7 @@ describe('runBench', () => {
     // compute_band reuses the frame it holds when the view hasn't moved (#170).
     const { wasm, now, calls } = fakeWasm()
     runBench(wasm, { compute: [VIEW], rounds: 2, budgetMs: 1, now })
-    const frames = calls.filter((call) => call.includes('[0,')).map((call) => call.split(' [')[0])
+    const frames = framesIn(calls)
     expect(frames).toHaveLength(4)
     expect(frames[1]).toBe('compute re=-0.5 40x24 it=256')
     expect(frames[3]).toBe('compute re=-0.5 40x24 it=256')
@@ -83,9 +83,8 @@ describe('runBench', () => {
     const { wasm, now, calls } = fakeWasm()
     const pan = { ...VIEW, name: 'pan', panBy: { dx: 4, dy: 2 } }
     const samples = runBench(wasm, { compute: [pan], rounds: 1, budgetMs: 1, now })
-    const frames = calls.filter((call) => call.includes('[0,')).map((call) => call.split(' [')[0])
     // The fake viewport moves its centre by -dx, so -0.5 becomes -4.5.
-    expect(frames.slice(-2)).toEqual([
+    expect(framesIn(calls).slice(-2)).toEqual([
       'compute re=-0.5 40x24 it=256',
       'compute re=-4.5 40x24 it=256',
     ])

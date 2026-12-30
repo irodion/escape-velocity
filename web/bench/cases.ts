@@ -2,6 +2,7 @@
  * What the benchmark times. The views are the ones the 2026-12 performance
  * review measured, so its numbers and later runs can be read side by side.
  */
+import { NORMALISATIONS } from '../src/settings.ts'
 import type { BenchOptions, ComputeCase } from './harness.ts'
 
 type View = Omit<ComputeCase, 'field'>
@@ -65,7 +66,7 @@ const VIEWS: readonly View[] = [
   },
 ]
 
-export const CASES: Pick<BenchOptions, 'compute' | 'colour'> = {
+export const CASES: Omit<BenchOptions, 'rounds' | 'now'> = {
   compute: [
     ...VIEWS.map((view): ComputeCase => ({ ...view, field: 'escape-time' })),
     ...VIEWS.map(
@@ -77,9 +78,8 @@ export const CASES: Pick<BenchOptions, 'compute' | 'colour'> = {
   colour: {
     // The app's largest render buffer (`MAX_RENDER_PIXELS`, 2.5M pixels).
     frame: { ...OPENING, field: 'escape-time', width: 2108, height: 1185 },
-    modes: ['clamped', 'cycled', 'histogram', 'linear', 'sqrt', 'logarithmic'],
+    modes: NORMALISATIONS,
   },
+  // Long enough for several samples a round of the shorter cases.
+  budgetMs: 60,
 }
-
-/** Long enough for several samples a round of all but the slowest cases. */
-export const BUDGET_MS = 60

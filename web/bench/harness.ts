@@ -5,7 +5,7 @@
  */
 import type { FieldName, FractalMode, NormalisationName } from '../src/settings.ts'
 import { fieldEnum, kindEnum, modeEnum, paletteEnum } from '../src/wasm-enums.ts'
-import { planBands } from '../src/worker/handler.ts'
+import { planBands } from '../src/worker/work-split.ts'
 import type * as Glue from '../wasm/fractal_wasm.js'
 
 export type BenchWasm = Pick<typeof Glue, 'Viewport' | 'compute_band' | 'colorize'>

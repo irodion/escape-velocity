@@ -1,7 +1,7 @@
 /** Turns the harness's samples into the numbers and tables the scripts print. */
 import type { Samples } from './harness.ts'
 
-export interface CaseResult {
+interface CaseResult {
   /**
    * The fastest sample: what the scripts compare. Interference from the rest
    * of the machine only ever adds time, so this repeats better than the median.

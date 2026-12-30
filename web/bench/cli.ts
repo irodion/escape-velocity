@@ -1,7 +1,8 @@
 /** The options and output the Node and browser scripts share. */
 import { readFileSync, writeFileSync } from 'node:fs'
 import { parseArgs } from 'node:util'
-import { formatRun, type RunResult } from './report.ts'
+import type { Samples } from './harness.ts'
+import { formatRun, type RunResult, summarise } from './report.ts'
 
 const OPTIONS = {
   rounds: { type: 'string', default: '12' },
@@ -10,12 +11,12 @@ const OPTIONS = {
   threads: { type: 'string' },
 } as const
 
-export interface Cli {
+interface Cli {
   readonly rounds: number
   /** Thread counts to run at; only the browser script accepts them. */
   readonly threads: readonly number[] | undefined
   /** Print one finished run, compared with the `--compare` file if given. */
-  readonly report: (label: string, run: RunResult) => void
+  readonly report: (label: string, samples: Samples) => void
   /** Write every reported run to the `--json` file, if given. */
   readonly save: () => void
 }
@@ -35,7 +36,8 @@ export function cli(accepts: { threads: boolean }): Cli {
   return {
     rounds: positiveInteger('--rounds', rounds),
     threads: threads?.split(',').map((count) => positiveInteger('--threads', count)),
-    report: (label, run) => {
+    report: (label, samples) => {
+      const run = summarise(samples)
       runs[label] = run
       console.log(`\n${label}\n${formatRun(run, before && (before[label] ?? {}))}`)
     },

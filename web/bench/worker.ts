@@ -5,7 +5,7 @@
  * a new worker for each thread count.
  */
 import init, * as wasm from '../wasm/fractal_wasm.js'
-import { BUDGET_MS, CASES } from './cases.ts'
+import { CASES } from './cases.ts'
 import { runBench, type Samples } from './harness.ts'
 
 export interface BenchRequest {
@@ -23,7 +23,7 @@ ctx.onmessage = async ({ data }: MessageEvent<BenchRequest>): Promise<void> => {
   try {
     await init()
     await wasm.initThreadPool(data.threads)
-    reply = { samples: runBench(wasm, { ...CASES, rounds: data.rounds, budgetMs: BUDGET_MS }) }
+    reply = { samples: runBench(wasm, { ...CASES, rounds: data.rounds }) }
   } catch (err) {
     // A rejection in a worker's async handler never reaches the page's
     // `onerror`, so send it as the reply.

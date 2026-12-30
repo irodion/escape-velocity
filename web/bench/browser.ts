@@ -6,18 +6,17 @@ import { availableParallelism } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { chromium } from '@playwright/test'
 import { createServer } from 'vite'
+import { poolSize } from '../src/worker/work-split.ts'
 import { cli } from './cli.ts'
-import { summarise } from './report.ts'
 import type { BenchReply, BenchRequest } from './worker.ts'
 
 const cores = availableParallelism()
-// By default: one thread, the app's pool (one fewer than the cores, see
-// src/worker/worker.ts) and every core.
+// By default: one thread, the app's pool and every core.
 const {
   rounds,
   report,
   save,
-  threads = [...new Set([1, Math.max(1, cores - 1), cores])],
+  threads = [...new Set([1, poolSize(cores), cores])],
 } = cli({ threads: true })
 
 // The dev server sends the cross-origin isolation headers threads need and
@@ -40,7 +39,7 @@ try {
       const request: BenchRequest = { threads: count, rounds }
       const reply = await page.evaluate(runInWorker, request)
       if ('error' in reply) throw new Error(`at ${count} threads: ${reply.error}`)
-      report(`chromium, ${count} thread${count === 1 ? '' : 's'}`, summarise(reply.samples))
+      report(`chromium, ${count} thread${count === 1 ? '' : 's'}`, reply.samples)
     }
   } finally {
     await browser.close()

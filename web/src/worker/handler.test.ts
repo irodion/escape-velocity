@@ -83,14 +83,9 @@ import {
   NormalizationMode,
   Palette,
 } from '../../wasm/fractal_wasm.js'
-import {
-  handleProbe,
-  handleRecolorize,
-  handleRender,
-  planBands,
-  type RenderHooks,
-} from './handler.js'
+import { handleProbe, handleRecolorize, handleRender, type RenderHooks } from './handler.js'
 import type { ProbeRequest, RecolorizeRequest, RenderRequest } from './protocol.js'
+import { planBands } from './work-split.js'
 
 interface MockedWasm {
   compute_band: ReturnType<typeof vi.fn>
