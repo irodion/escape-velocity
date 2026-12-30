@@ -32,6 +32,7 @@ import type {
   RenderError,
   RenderRequest,
 } from './protocol.js'
+import { poolSize } from './work-split.js'
 
 // `self` is the DedicatedWorkerGlobalScope inside a module worker.
 const ctx = self as unknown as DedicatedWorkerGlobalScope
@@ -109,14 +110,10 @@ async function boot(): Promise<void> {
 
   try {
     // Stand up the rayon thread pool before announcing readiness, so the first
-    // `compute` already runs multicore. Size it to one *fewer* than the
-    // logical-core count: the pool runs alongside this coordinating worker and
-    // the main thread, so claiming every core oversubscribes and can starve the
-    // compositor the wheel Preview is composited on (P7, #83). `hardwareConcurrency`
-    // can be `undefined` on some mobile/privacy browsers; `|| 1` floors it so the
-    // arithmetic never yields `NaN` (which would spawn a broken pool), and
-    // `Math.max(1, …)` keeps a single-core device at a pool of one.
-    await initThreadPool(Math.max(1, (navigator.hardwareConcurrency || 1) - 1))
+    // `compute` already runs multicore. `hardwareConcurrency` can be `undefined`
+    // on some mobile/privacy browsers; `|| 1` floors it so the arithmetic never
+    // yields `NaN` (which would spawn a broken pool).
+    await initThreadPool(poolSize(navigator.hardwareConcurrency || 1))
   } catch (err) {
     postBootError('thread-pool', err)
     return
