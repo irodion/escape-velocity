@@ -196,7 +196,8 @@ Compare the `min ms` column, as `--compare` does: other work on the machine
 only ever makes a sample slower. A `*` marks a change of more than 5%. Run the
 same build twice first to see how far your machine's numbers move by
 themselves: a run on every core has none to spare for anything else, so even
-light work beside it can cost 10%. Nothing here runs in CI, and a slower result fails nothing.
+light work beside it can cost 10%. Take the two runs one right after the other;
+on a shared machine, numbers from an hour ago can be as far off. Nothing here runs in CI, and a slower result fails nothing.
 
 ## Releases
 

@@ -40,6 +40,12 @@ describe('formatRun', () => {
     )
   })
 
+  it('does not mark a change of exactly 5% either way', () => {
+    const of = (ms: number) => ({ deep: { minMs: ms, medianMs: ms, samples: 1 } })
+    expect(formatRun(of(105), of(100))).toMatch(/\+5\.0%$/)
+    expect(formatRun(of(95), of(100))).toMatch(/-5\.0%$/)
+  })
+
   it('says so when the earlier run lacks a case', () => {
     const before = { deep: { minMs: 703.04, medianMs: 709, samples: 12 } }
     expect(formatRun(run, before).split('\n').slice(1)).toEqual([

@@ -2,7 +2,6 @@
  * Times the shipped WASM in headless Chromium at several thread counts. Run it
  * with `pnpm bench:browser`.
  */
-import { availableParallelism } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { chromium } from '@playwright/test'
 import { createServer } from 'vite'
@@ -10,14 +9,7 @@ import { poolSize } from '../src/worker/work-split.ts'
 import { cli } from './cli.ts'
 import type { BenchReply, BenchRequest } from './worker.ts'
 
-const cores = availableParallelism()
-// By default: one thread, the app's pool and every core.
-const {
-  rounds,
-  report,
-  save,
-  threads = [...new Set([1, poolSize(cores), cores])],
-} = cli({ threads: true })
+const { rounds, report, save, threads } = cli({ threads: true })
 
 // The dev server sends the cross-origin isolation headers threads need and
 // fixes up the pool's worker script (vite.config.ts). No file watching: an
@@ -35,7 +27,10 @@ try {
   try {
     const page = await browser.newPage()
     await page.goto(`${base}bench/index.html`)
-    for (const count of threads) {
+    // By default: one thread, the app's pool and every core, by the browser's
+    // own count of the cores, which is the one the app sizes its pool from.
+    const cores = await page.evaluate(() => navigator.hardwareConcurrency)
+    for (const count of threads ?? new Set([1, poolSize(cores), cores])) {
       const request: BenchRequest = { threads: count, rounds }
       const reply = await page.evaluate(runInWorker, request)
       if ('error' in reply) throw new Error(`at ${count} threads: ${reply.error}`)
