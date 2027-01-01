@@ -6,6 +6,11 @@ import { Viewport } from '../src/viewport.js'
 export const START = { re: -0.7435, im: 0.1314, zoom: 200 }
 export const START_HASH = `#re=${START.re}&im=${START.im}&z=${START.zoom}&it=256&kind=mandelbrot`
 
+// A deep view at a high `max_iter`: a full frame takes seconds, so reusing
+// most of it shows plainly in the time a render takes.
+export const DEEP_HASH =
+  '#re=-0.743643887037151&im=0.131825904205330&z=2e8&it=4096&pal=viridis&norm=histogram&kind=mandelbrot&field=escape-time'
+
 // Booting instantiates the threaded WASM module and starts its pool in the
 // worker: seconds on a small CI runner, past `expect`'s default 5 s.
 const BOOT_TIMEOUT_MS = 30_000
@@ -167,4 +172,55 @@ export async function settledRgba(page: Page): Promise<Buffer> {
     return btoa(binary)
   })
   return Buffer.from(base64, 'base64')
+}
+
+/** What the page's view looks like rendered from scratch, in a page of its own. */
+export async function freshRgba(page: Page): Promise<Buffer> {
+  const fresh = await page.context().newPage()
+  await boot(fresh, new URL(page.url()).hash)
+  return settledRgba(fresh)
+}
+
+interface RenderTimer {
+  /** When the worker was ready (the stage stopped being inert). */
+  ready(): Promise<number>
+  /** The time from `since` to the next render finishing (`aria-busy` cleared). */
+  doneAfter(since: number): Promise<number>
+}
+
+/** Time the page's renders, in its own `performance.now()`. Call before `boot`. */
+export async function timeRenders(page: Page): Promise<RenderTimer> {
+  // Log when the stage's `inert` (the boot) and `aria-busy` (a render in
+  // flight) change, from the page's first script on.
+  await page.addInitScript(() => {
+    const log: Array<{ at: number; inert: boolean; busy: boolean }> = []
+    Object.assign(window, { stageLog: log })
+    new MutationObserver(() => {
+      const stage = document.querySelector('.stage')
+      if (stage === null) return
+      const entry = { inert: stage.hasAttribute('inert'), busy: stage.hasAttribute('aria-busy') }
+      const last = log.at(-1)
+      if (last?.inert !== entry.inert || last?.busy !== entry.busy) {
+        log.push({ at: performance.now(), ...entry })
+      }
+    }).observe(document, {
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['inert', 'aria-busy'],
+    })
+  })
+  const stageLog = (): Promise<Array<{ at: number; inert: boolean; busy: boolean }>> =>
+    page.evaluate(() => (window as unknown as { stageLog: [] }).stageLog)
+  return {
+    ready: async () => (await stageLog()).find((e) => !e.inert)?.at ?? Number.NaN,
+    doneAfter: async (since) => {
+      await expect
+        .poll(async () => (await stageLog()).some((e) => e.at > since && !e.busy), {
+          timeout: 60_000,
+        })
+        .toBe(true)
+      const done = (await stageLog()).find((e) => e.at > since && !e.busy)
+      return (done?.at ?? Number.NaN) - since
+    },
+  }
 }

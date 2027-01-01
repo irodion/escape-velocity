@@ -64,8 +64,8 @@ thread_local! {
 
 /// What a frame in [`ITER_BUFFER`] was computed from: everything a pixel's
 /// value depends on. Two bands belong to one frame only if their keys agree,
-/// and a new frame can reuse the last one's pixels (#170) only if its key
-/// differs by nothing but a whole-pixel pan.
+/// and a new frame can reuse the last one's pixels only if its key differs by
+/// nothing but a whole-pixel pan (#170) or a higher `max_iter`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FrameKey {
     viewport: CoreViewport,
@@ -74,19 +74,32 @@ struct FrameKey {
     field: CoreField,
 }
 
+/// What a frame keeps of the one the buffer held before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reuse {
+    /// Nothing: every pixel is computed.
+    Nothing,
+    /// The pixels a pan by `(dx, dy)` whole pixels keeps in view (#170), as
+    /// `fractal_core::whole_pixel_shift` returns it: the buffer is shifted by
+    /// it, and the bands compute the rest.
+    Panned { dx: i64, dy: i64 },
+    /// The escaped pixels of the same view at a lower `max_iter`: the bands
+    /// compute the ones inside the set.
+    Escaped,
+}
+
 /// The frame [`ITER_BUFFER`] holds, recorded when its first band starts so
 /// the reads need nothing from JS that could disagree with the buffer — not
 /// its length, not its size, not the `max_iter` it was computed at.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Frame {
     key: FrameKey,
-    /// The pixels carried over from the previous frame by a pan (#170), which
-    /// no band computes; [`Region::EMPTY`] for a frame computed in full.
-    carried: Region,
+    reuse: Reuse,
     /// The viewport of the last frame computed in full, which a chain of pans
     /// started from: a pan is reused only while it stays on this frame's pixel
     /// grid, so the per-pan tolerance can't add up across pans (see
-    /// `fractal_core::on_pixel_grid`).
+    /// `fractal_core::on_pixel_grid`). A raised frame keeps the grid it had: its
+    /// escaped pixels are still the ones those pans carried.
     grid: CoreViewport,
     /// Rows `[0, rows_done)` are filled.
     rows_done: u32,
@@ -108,75 +121,68 @@ impl Frame {
     }
 }
 
-/// A whole-pixel pan `(dx, dy)`, as `fractal_core::whole_pixel_shift` returns it.
-type PixelShift = (i64, i64);
-
 /// The frame state after writing band `[y0, y1)` of the frame `key` over
-/// `current`, or why that band may not be written. Alongside it, for a band
-/// that starts a frame by panning the last one, the shift to apply to the
-/// buffer first.
+/// `current`, or why that band may not be written.
 ///
-/// `y0 == 0` starts a new frame. If `current` is a complete frame and `key` is
-/// it panned by whole pixels (same zoom, size, `max_iter`, family and Field;
-/// see `fractal_core::whole_pixel_shift`), still on the pixel grid of the frame
-/// its pans started from, the new frame carries the pixels the pan keeps in
-/// view, and the buffer must be shifted by the returned `(dx, dy)`; otherwise
-/// it abandons whatever the buffer held and becomes the new grid. Any other band
-/// must continue the frame in progress exactly where the last band stopped,
-/// with the same key: so the bands tile the buffer in order, a band can never
-/// index past it, and a frame counts as complete only once every row has
-/// actually been written.
+/// `y0 == 0` starts a new frame, which keeps what it can of `current` (see
+/// [`reusable`]); if that is nothing, it abandons whatever the buffer held and
+/// becomes the new grid. Any other band must continue the frame in progress
+/// exactly where the last band stopped, with the same key: so the bands tile
+/// the buffer in order, a band can never index past it, and a frame counts as
+/// complete only once every row has actually been written.
 fn next_frame(
     current: Option<Frame>,
     key: FrameKey,
     y0: u32,
     y1: u32,
-) -> Result<(Frame, Option<PixelShift>), &'static str> {
-    let (width, height) = (key.viewport.width, key.viewport.height);
-    if y0 > y1 || y1 > height {
+) -> Result<Frame, &'static str> {
+    if y0 > y1 || y1 > key.viewport.height {
         return Err("compute_band: require y0 <= y1 <= viewport.height");
     }
     if y0 == 0 {
-        let pan = current
-            .filter(|frame| {
-                frame.is_complete()
-                    && frame.key.max_iter == key.max_iter
-                    && frame.key.kind == key.kind
-                    && frame.key.field == key.field
-                    && fractal_core::on_pixel_grid(&frame.grid, &key.viewport)
-            })
-            .and_then(|frame| {
-                fractal_core::whole_pixel_shift(&frame.key.viewport, &key.viewport)
-                    .map(|shift| (frame.grid, shift))
-            });
-        let frame = match pan {
-            Some((grid, (dx, dy))) => Frame {
-                key,
-                carried: Region::carried(width, height, dx, dy),
-                grid,
-                rows_done: y1,
-            },
-            None => Frame {
-                key,
-                carried: Region::EMPTY,
-                grid: key.viewport,
-                rows_done: y1,
-            },
-        };
-        return Ok((frame, pan.map(|(_, shift)| shift)));
+        let (reuse, grid) = current
+            .and_then(|frame| Some((reusable(frame, key)?, frame.grid)))
+            .unwrap_or((Reuse::Nothing, key.viewport));
+        return Ok(Frame {
+            key,
+            reuse,
+            grid,
+            rows_done: y1,
+        });
     }
     match current {
-        Some(frame) if frame.key == key && frame.rows_done == y0 => Ok((
-            Frame {
-                rows_done: y1,
-                ..frame
-            },
-            None,
-        )),
+        Some(frame) if frame.key == key && frame.rows_done == y0 => Ok(Frame {
+            rows_done: y1,
+            ..frame
+        }),
         _ => Err(
             "compute_band: a band must continue the frame in progress (start each frame at y0 == 0)",
         ),
     }
+}
+
+/// What a new frame `key` can keep of `frame`, if anything. `frame` must be
+/// complete, and of the same family and Field. Then `key` may be:
+///
+/// - the same view at a higher `max_iter`. The same viewport exactly, not one
+///   within a pan's tolerance, so that the result is bit-identical to a fresh
+///   frame unless an earlier pan carried pixels over;
+/// - `frame` panned by whole pixels at the same `max_iter` (see
+///   `fractal_core::whole_pixel_shift`), still on the pixel grid of the frame
+///   its pans started from.
+fn reusable(frame: Frame, key: FrameKey) -> Option<Reuse> {
+    let old = frame.key;
+    if !frame.is_complete() || old.kind != key.kind || old.field != key.field {
+        return None;
+    }
+    if old.max_iter < key.max_iter && old.viewport == key.viewport {
+        return Some(Reuse::Escaped);
+    }
+    if old.max_iter != key.max_iter || !fractal_core::on_pixel_grid(&frame.grid, &key.viewport) {
+        return None;
+    }
+    let (dx, dy) = fractal_core::whole_pixel_shift(&old.viewport, &key.viewport)?;
+    Some(Reuse::Panned { dx, dy })
 }
 
 /// The buffer's frame, if every one of its bands is in.
@@ -533,6 +539,13 @@ fn core_fractal_kind(
 /// sample, however many pans it survives (see `fractal_core`'s `frame_shift`
 /// module).
 ///
+/// ## Raised `max_iter`
+///
+/// When the new frame is the complete frame the buffer holds at a higher
+/// `max_iter`, with nothing else changed, the buffer stays as it is and every
+/// band computes only the pixels inside the set: see
+/// `fractal_core::raise_rows_in_place` for why the others can't change.
+///
 /// `c_re` / `c_im` (for finiteness, via `core_fractal_kind`) and the band
 /// range are validated at this WASM↔JS boundary. A rejected band changes
 /// nothing: the buffer keeps whatever frame it held.
@@ -557,7 +570,7 @@ pub fn compute_band(
         kind: core_fractal_kind("compute_band", kind, c_re, c_im)?,
         field: field.into(),
     };
-    let (frame, shift) = next_frame(FRAME.get(), key, y0, y1).map_err(JsError::new)?;
+    let frame = next_frame(FRAME.get(), key, y0, y1).map_err(JsError::new)?;
     let (width, height) = (frame.width(), frame.height());
     let w = width as usize;
     // Record the band's rows as unfilled before touching the buffer, so a trap
@@ -571,12 +584,7 @@ pub fn compute_band(
     ITER_BUFFER.with(|cell| {
         let mut iters = cell.borrow_mut();
         if y0 == 0 {
-            if let Some((dx, dy)) = shift {
-                // A pan of the complete frame the buffer holds (#170): move its
-                // pixels to where the new frame shows them. The bands below
-                // compute only what the pan exposed.
-                fractal_core::shift_in_place(&mut iters, width, height, dx, dy);
-            } else {
+            match frame.reuse {
                 // Fresh frame: size the persistent buffer to the whole frame
                 // once. `resize` zero-fills, but that single memset is far
                 // cheaper than the per-band intermediate `Vec` + concatenating
@@ -584,34 +592,43 @@ pub fn compute_band(
                 // band — and it lets each band fill its slice in place below.
                 // The allocation is reused across frames (capacity retained, P4
                 // #80).
-                iters.clear();
-                iters.resize(w * (height as usize), 0.0);
+                Reuse::Nothing => {
+                    iters.clear();
+                    iters.resize(w * (height as usize), 0.0);
+                }
+                // Move the old frame's pixels to where the new one shows them.
+                Reuse::Panned { dx, dy } => {
+                    fractal_core::shift_in_place(&mut iters, width, height, dx, dy);
+                }
+                Reuse::Escaped => {}
             }
             // A new frame's values differ, so its colouring will too. A
             // re-render of the very same view (a zero shift) keeps them all.
-            if shift != Some((0, 0)) {
+            if frame.reuse != (Reuse::Panned { dx: 0, dy: 0 }) {
                 LAST_NORM.set(None);
             }
         }
         // Each band writes straight into its absolute slice `[y0*w, y1*w)` — no
         // intermediate buffer, no copy. `next_frame` has checked that the
-        // slices tile the frame in order, so this never indexes past it. Only
-        // the pixels the frame didn't carry over are computed: all of them for
-        // a fresh frame.
+        // slices tile the frame in order, so this never indexes past it.
         let band = &mut iters[(y0 as usize) * w..(y1 as usize) * w];
-        for (ry0, ry1, x0, x1) in frame.carried.exposed(width, y0, y1) {
-            let rows = &mut band[((ry0 - y0) as usize) * w..((ry1 - y0) as usize) * w];
-            fractal_core::compute_region_into(
-                &key.viewport,
-                max_iter,
-                key.kind,
-                key.field,
-                ry0,
-                ry1,
-                x0,
-                x1,
-                rows,
-            );
+        let (view, kind, field) = (&key.viewport, key.kind, key.field);
+        match frame.reuse {
+            Reuse::Nothing => {
+                fractal_core::compute_rows_into(view, max_iter, kind, field, y0, y1, band);
+            }
+            Reuse::Panned { dx, dy } => {
+                let carried = Region::carried(width, height, dx, dy);
+                for (ry0, ry1, x0, x1) in carried.exposed(width, y0, y1) {
+                    let rows = &mut band[((ry0 - y0) as usize) * w..((ry1 - y0) as usize) * w];
+                    fractal_core::compute_region_into(
+                        view, max_iter, kind, field, ry0, ry1, x0, x1, rows,
+                    );
+                }
+            }
+            Reuse::Escaped => {
+                fractal_core::raise_rows_in_place(view, max_iter, kind, field, y0, y1, band);
+            }
         }
     });
     FRAME.set(Some(frame));
@@ -779,28 +796,47 @@ mod tests {
     fn frame(rows_done: u32) -> Frame {
         Frame {
             key: key(),
-            carried: Region::EMPTY,
+            reuse: Reuse::Nothing,
             grid: key().viewport,
             rows_done,
         }
     }
 
-    /// A band of the frame at `key()` panned by `(dx, dy)` pixels.
+    /// Rows `[y0, y1)` of the frame `key`, through the export.
+    fn render(key: FrameKey, y0: u32, y1: u32) {
+        let (kind, c) = match key.kind {
+            CoreFractalKind::Mandelbrot => (FractalKind::Mandelbrot, Complex64::new(0.0, 0.0)),
+            CoreFractalKind::Julia { c } => (FractalKind::Julia, c),
+        };
+        let field = match key.field {
+            CoreField::EscapeTime => Field::EscapeTime,
+            CoreField::DistanceEstimate => Field::DistanceEstimate,
+        };
+        let viewport = Viewport {
+            inner: key.viewport,
+        };
+        compute_band(&viewport, key.max_iter, kind, c.re, c.im, field, y0, y1)
+            .expect("band continues the frame");
+    }
+
+    fn buffer() -> Vec<f32> {
+        ITER_BUFFER.with(|cell| cell.borrow().clone())
+    }
+
+    fn fresh(key: FrameKey) -> Vec<f32> {
+        fractal_core::compute(&key.viewport, key.max_iter, key.kind, key.field)
+    }
+
+    /// The frame at `key()` panned by `(dx, dy)` pixels.
+    fn panned(dx: f64, dy: f64) -> FrameKey {
+        FrameKey {
+            viewport: key().viewport.pan_by_pixels(dx, dy),
+            ..key()
+        }
+    }
+
     fn panned_band(dx: f64, dy: f64, y0: u32, y1: u32) {
-        let at = key().viewport.pan_by_pixels(dx, dy);
-        let viewport =
-            Viewport::new(at.center.re, at.center.im, at.zoom, W, H).expect("valid viewport");
-        compute_band(
-            &viewport,
-            MAX_ITER,
-            FractalKind::Mandelbrot,
-            0.0,
-            0.0,
-            Field::EscapeTime,
-            y0,
-            y1,
-        )
-        .expect("band continues the frame");
+        render(panned(dx, dy), y0, y1);
     }
 
     fn band(y0: u32, y1: u32) {
@@ -822,18 +858,12 @@ mod tests {
 
     #[test]
     fn a_frame_starts_at_row_zero_and_completes_at_its_height() {
-        assert_eq!(next_frame(None, key(), 0, 1), Ok((frame(1), None)));
+        assert_eq!(next_frame(None, key(), 0, 1), Ok(frame(1)));
         assert!(!frame(1).is_complete());
-        assert_eq!(
-            next_frame(Some(frame(1)), key(), 1, H),
-            Ok((frame(H), None))
-        );
+        assert_eq!(next_frame(Some(frame(1)), key(), 1, H), Ok(frame(H)));
         assert!(frame(H).is_complete());
         // Row zero starts over, whatever the buffer held.
-        assert_eq!(
-            next_frame(Some(frame(2)), key(), 0, 1),
-            Ok((frame(1), None))
-        );
+        assert_eq!(next_frame(Some(frame(2)), key(), 0, 1), Ok(frame(1)));
         let other = FrameKey {
             viewport: CoreViewport::new(Complex64::new(0.0, 0.0), 1.0, 8, 8),
             max_iter: 16,
@@ -841,15 +871,12 @@ mod tests {
         };
         assert_eq!(
             next_frame(Some(frame(H)), other, 0, 8),
-            Ok((
-                Frame {
-                    key: other,
-                    carried: Region::EMPTY,
-                    grid: other.viewport,
-                    rows_done: 8,
-                },
-                None
-            )),
+            Ok(Frame {
+                key: other,
+                reuse: Reuse::Nothing,
+                grid: other.viewport,
+                rows_done: 8,
+            }),
         );
     }
 
@@ -900,21 +927,13 @@ mod tests {
 
     #[test]
     fn a_whole_pixel_pan_of_a_complete_frame_carries_it_over() {
-        let panned = |dx: f64, dy: f64| FrameKey {
-            viewport: key().viewport.pan_by_pixels(dx, dy),
-            ..key()
-        };
-        let (frame, shift) = next_frame(Some(frame(H)), panned(1.0, -1.0), 0, 1).expect("starts");
-        assert_eq!(shift, Some((1, -1)));
-        assert_eq!(frame.carried, Region::carried(W, H, 1, -1));
-        // The continuing bands keep the carried region.
+        let frame = next_frame(Some(frame(H)), panned(1.0, -1.0), 0, 1).expect("starts");
+        assert_eq!(frame.reuse, Reuse::Panned { dx: 1, dy: -1 });
         // It stays anchored to the grid the first frame was computed on.
         assert_eq!(frame.grid, key().viewport);
-        let (next, shift) = next_frame(Some(frame), panned(1.0, -1.0), 1, H).expect("continues");
-        assert_eq!(
-            (next.carried, next.grid, shift),
-            (frame.carried, frame.grid, None)
-        );
+        // The continuing bands know of the pan too.
+        let next = next_frame(Some(frame), panned(1.0, -1.0), 1, H).expect("continues");
+        assert_eq!((next.reuse, next.grid), (frame.reuse, frame.grid));
     }
 
     #[test]
@@ -929,12 +948,12 @@ mod tests {
             viewport: once.viewport.pan_by_pixels(step, 0.0),
             ..key()
         };
-        let (first, shift) = next_frame(Some(frame(H)), once, 0, H).expect("starts");
-        assert_eq!(shift, Some((1, 0)));
-        let (second, shift) = next_frame(Some(first), twice, 0, H).expect("starts");
+        let first = next_frame(Some(frame(H)), once, 0, H).expect("starts");
+        assert_eq!(first.reuse, Reuse::Panned { dx: 1, dy: 0 });
+        let second = next_frame(Some(first), twice, 0, H).expect("starts");
         assert_eq!(
-            (second.carried, second.grid, shift),
-            (Region::EMPTY, twice.viewport, None)
+            (second.reuse, second.grid),
+            (Reuse::Nothing, twice.viewport)
         );
     }
 
@@ -953,8 +972,7 @@ mod tests {
     fn a_pan_is_computed_in_full_unless_it_pans_a_complete_frame_and_nothing_else() {
         let pan = key().viewport.pan_by_pixels(1.0, 0.0);
         let full = |current: Frame, next: FrameKey| {
-            let (frame, shift) = next_frame(Some(current), next, 0, 1).expect("starts");
-            (frame.carried, shift) == (Region::EMPTY, None)
+            next_frame(Some(current), next, 0, 1).expect("starts").reuse == Reuse::Nothing
         };
         // An incomplete frame.
         assert!(full(
@@ -1001,19 +1019,13 @@ mod tests {
     #[test]
     fn a_panned_frame_carries_the_old_pixels_and_computes_the_exposed_ones() {
         band(0, H);
-        let old = ITER_BUFFER.with(|cell| cell.borrow().clone());
+        let old = buffer();
         // Panned right by 1 and up by 1, in two bands.
         panned_band(1.0, -1.0, 0, 1);
         panned_band(1.0, -1.0, 1, H);
         assert!(complete_frame().is_some());
-        let got = ITER_BUFFER.with(|cell| cell.borrow().clone());
-        let at = key().viewport.pan_by_pixels(1.0, -1.0);
-        let fresh = fractal_core::compute(
-            &at,
-            MAX_ITER,
-            CoreFractalKind::Mandelbrot,
-            CoreField::EscapeTime,
-        );
+        let got = buffer();
+        let fresh = fresh(panned(1.0, -1.0));
         let carried = Region::carried(W, H, 1, -1);
         for y in 0..H {
             for x in 0..W {
@@ -1028,6 +1040,170 @@ mod tests {
                 assert_eq!(got[i].to_bits(), expected.to_bits(), "({x}, {y})");
             }
         }
+    }
+
+    /// A view with all three kinds of pixel when its `max_iter` goes from `low`
+    /// to `high`: escaped before, escaping only now, and inside at both.
+    fn raisable(kind: CoreFractalKind, field: CoreField) -> (FrameKey, FrameKey) {
+        let (re, im, zoom, low, high) = match kind {
+            CoreFractalKind::Mandelbrot => (-0.7435, 0.1314, 200.0, 256, 320),
+            CoreFractalKind::Julia { .. } => (0.0, 0.0, 0.08, 32, 64),
+        };
+        let at = |max_iter| FrameKey {
+            viewport: CoreViewport::new(Complex64::new(re, im), zoom, 64, 48),
+            max_iter,
+            kind,
+            field,
+        };
+        (at(low), at(high))
+    }
+
+    fn seahorse() -> (FrameKey, FrameKey) {
+        raisable(CoreFractalKind::Mandelbrot, CoreField::EscapeTime)
+    }
+
+    fn render_all(key: FrameKey) {
+        render(key, 0, 17);
+        render(key, 17, key.viewport.height);
+    }
+
+    fn bits(values: &[f32]) -> Vec<u32> {
+        values.iter().map(|v| v.to_bits()).collect()
+    }
+
+    /// Overwrite every escaped pixel with a value no kernel returns, so a pixel
+    /// still holding it afterwards was kept and any other was computed.
+    fn mark_escaped() {
+        ITER_BUFFER.with(|cell| {
+            for v in cell.borrow_mut().iter_mut().filter(|v| !v.is_nan()) {
+                *v = MARK;
+            }
+        });
+    }
+    const MARK: f32 = -1.0;
+
+    #[test]
+    fn raising_max_iter_keeps_the_escaped_pixels_and_computes_the_rest() {
+        let (low, high) = seahorse();
+        render_all(low);
+        let before = buffer();
+        mark_escaped();
+        render_all(high);
+        assert!(complete_frame().is_some());
+        let expected: Vec<f32> = before
+            .iter()
+            .zip(fresh(high))
+            .map(|(old, new)| if old.is_nan() { new } else { MARK })
+            .collect();
+        assert_eq!(bits(&buffer()), bits(&expected));
+    }
+
+    #[test]
+    fn a_raised_frame_is_bit_identical_to_a_fresh_one() {
+        let kinds = [
+            CoreFractalKind::Mandelbrot,
+            CoreFractalKind::Julia {
+                c: Complex64::new(-0.123, 0.745),
+            },
+        ];
+        for kind in kinds {
+            for field in [CoreField::EscapeTime, CoreField::DistanceEstimate] {
+                let (low, high) = raisable(kind, field);
+                render_all(low);
+                let before = buffer();
+                render_all(high);
+                let after = buffer();
+                assert_eq!(bits(&after), bits(&fresh(high)), "{kind:?} {field:?}");
+                // The view has every kind of pixel, or this proves nothing.
+                let count = |was_inside: bool, is_inside: bool| {
+                    before
+                        .iter()
+                        .zip(&after)
+                        .filter(|(b, a)| b.is_nan() == was_inside && a.is_nan() == is_inside)
+                        .count()
+                };
+                assert!(count(false, false) > 0, "{kind:?} {field:?}: none kept");
+                assert!(count(true, false) > 0, "{kind:?} {field:?}: none escape");
+                assert!(count(true, true) > 0, "{kind:?} {field:?}: none inside");
+            }
+        }
+    }
+
+    #[test]
+    fn lowering_max_iter_computes_the_frame_in_full() {
+        let (low, high) = seahorse();
+        render_all(high);
+        mark_escaped();
+        render_all(low);
+        assert_eq!(bits(&buffer()), bits(&fresh(low)));
+    }
+
+    #[test]
+    fn a_raise_that_also_changes_the_view_family_or_field_is_computed_in_full() {
+        let (low, high) = seahorse();
+        let changed = [
+            // Within a pan's tolerance of the same view, but not the same.
+            FrameKey {
+                viewport: high.viewport.pan_by_pixels(0.001, 0.0),
+                ..high
+            },
+            FrameKey {
+                kind: CoreFractalKind::Julia {
+                    c: Complex64::new(-0.123, 0.745),
+                },
+                ..high
+            },
+            FrameKey {
+                field: CoreField::DistanceEstimate,
+                ..high
+            },
+        ];
+        for next in changed {
+            render_all(low);
+            mark_escaped();
+            render_all(next);
+            assert_eq!(bits(&buffer()), bits(&fresh(next)), "{next:?}");
+        }
+    }
+
+    #[test]
+    fn the_frame_after_an_abandoned_raise_is_computed_in_full() {
+        let (low, high) = seahorse();
+        render_all(low);
+        // Superseded after its first band: the rows below are still `low`'s.
+        render(high, 0, 17);
+        assert!(complete_frame().is_none());
+        mark_escaped();
+        render_all(high);
+        assert_eq!(bits(&buffer()), bits(&fresh(high)));
+    }
+
+    #[test]
+    fn a_raise_drops_the_old_frame_s_colouring() {
+        let (low, high) = seahorse();
+        render_all(low);
+        colorize(Palette::Viridis, NormalizationMode::Histogram).expect("frame is complete");
+        render_all(high);
+        assert!(LAST_NORM.with(|c| c.borrow().is_none()));
+    }
+
+    #[test]
+    fn a_raise_keeps_the_pixels_and_the_grid_of_the_pans_before_it() {
+        let (low, high) = seahorse();
+        // Each step is within the per-pan tolerance of whole pixels; two are not.
+        let step = 1.0 + 0.6 * fractal_core::SHIFT_TOLERANCE_PX;
+        let pan = |key: FrameKey| FrameKey {
+            viewport: key.viewport.pan_by_pixels(step, 0.0),
+            ..key
+        };
+        render_all(low);
+        render_all(pan(low));
+        mark_escaped();
+        render_all(pan(high));
+        assert!(buffer().contains(&MARK), "the raise kept nothing");
+        // A second step is off the first frame's grid, whatever `max_iter`.
+        render_all(pan(pan(high)));
+        assert_eq!(bits(&buffer()), bits(&fresh(pan(pan(high)))));
     }
 
     #[test]

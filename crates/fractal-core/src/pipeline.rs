@@ -223,12 +223,113 @@ pub fn compute_region_into(
         return;
     }
     let columns = x0 as usize..x1 as usize;
+    fill(viewport, max_iter, kind, field, y0, columns, Fill::All, out);
+}
+
+/// Bring rows `[y0, y1)` of a frame computed at a lower `max_iter` up to
+/// `max_iter`, in place: run the kernel again for the pixels that were inside
+/// the set (`NaN`) and leave every other one alone. `out` is laid out as in
+/// [`compute_rows_into`] and already holds those rows at the lower `max_iter`,
+/// same `viewport`, `kind` and `field`.
+///
+/// The result is bit-identical to computing the rows at `max_iter`. Both
+/// kernels use `max_iter` only as the loop's bound, so an orbit that escaped
+/// within the lower bound takes the same steps to the same value under any
+/// higher one; only an orbit that had not escaped can end differently. It does
+/// not work downwards: a stored value doesn't say exactly at which step its
+/// orbit escaped, so it can't tell which pixels a lower bound would turn
+/// inside.
+pub fn raise_rows_in_place(
+    viewport: &Viewport,
+    max_iter: u32,
+    kind: FractalKind,
+    field: Field,
+    y0: u32,
+    y1: u32,
+    out: &mut [f32],
+) {
+    debug_assert_eq!(
+        out.len(),
+        ((y1 - y0) as usize) * (viewport.width as usize),
+        "raise_rows_in_place: out length must equal (y1 - y0) * width",
+    );
+    let columns = 0..viewport.width as usize;
+    fill(
+        viewport,
+        max_iter,
+        kind,
+        field,
+        y0,
+        columns,
+        Fill::Inside,
+        out,
+    );
+}
+
+/// Which of a region's pixels to compute.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fill {
+    All,
+    /// Only those holding the `NaN` inside-set sentinel.
+    Inside,
+}
+
+/// Dispatch on the [`Field`], once per call.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the same compute parameters and region as `compute_region_into`, its caller."
+)]
+fn fill(
+    viewport: &Viewport,
+    max_iter: u32,
+    kind: FractalKind,
+    field: Field,
+    y0: u32,
+    columns: Range<usize>,
+    which: Fill,
+    out: &mut [f32],
+) {
     match field {
-        Field::EscapeTime => fill_escape_time(viewport, max_iter, kind, y0, columns, out),
+        Field::EscapeTime => fill_escape_time(viewport, max_iter, kind, y0, columns, which, out),
         Field::DistanceEstimate => {
-            fill_distance_estimate(viewport, max_iter, kind, y0, columns, out);
+            fill_distance_estimate(viewport, max_iter, kind, y0, columns, which, out);
         }
     }
+}
+
+/// Set the pixels `which` selects in `columns` of `out`, whose first row is the
+/// frame's row `y0`, to `value(px, py)`.
+///
+/// The pixels are independent, so the work fans out across a `rayon` parallel
+/// iterator over pixel **rows** — `out` is split into `width`-sized row chunks
+/// by `par_chunks_mut`, and each chunk is filled in place. `par_chunks_mut` is
+/// an *indexed* parallel iterator, so rayon writes straight into `out` with no
+/// per-split intermediate buffers and no concatenating copy (the cost the old
+/// `flat_map_iter → collect` paid every frame, P4 #80). Order is preserved:
+/// band-relative chunk `i` is absolute row `py = y0 + i`, so
+/// `out[(py - y0) * width + px]` stays row-major and bit-identical to a serial
+/// walk — parallelism is invisible in the output. Natively this uses rayon's
+/// OS-thread pool; in the browser the worker first stands up a
+/// `wasm-bindgen-rayon` thread pool (Slice 7C) that backs the same `par_iter`.
+fn fill_pixels(
+    width: u32,
+    y0: u32,
+    columns: Range<usize>,
+    which: Fill,
+    out: &mut [f32],
+    value: impl Fn(u32, u32) -> f32 + Sync,
+) {
+    out.par_chunks_mut(width as usize)
+        .enumerate()
+        .for_each(|(i, row)| {
+            let py = y0 + i as u32;
+            for (px, slot) in row[columns.clone()].iter_mut().enumerate() {
+                if which == Fill::Inside && !slot.is_nan() {
+                    continue;
+                }
+                *slot = value((columns.start + px) as u32, py);
+            }
+        });
 }
 
 /// The smooth escape-time computation: a row-major buffer whose entry
@@ -244,52 +345,34 @@ pub fn compute_region_into(
 /// is hoisted out of the per-pixel work so the branch predictor sees
 /// the same target every pixel within one frame.
 ///
-/// The per-pixel escape-time calls are independent, so the work fans out
-/// across a `rayon` parallel iterator over pixel **rows** — `out` is split
-/// into `width`-sized row chunks by `par_chunks_mut`, and each chunk is
-/// filled in place. `par_chunks_mut` is an *indexed* parallel iterator, so
-/// rayon writes straight into `out` with no per-split intermediate buffers and
-/// no concatenating copy (the cost the old `flat_map_iter → collect` paid every
-/// frame, P4 #80). Order is preserved: band-relative chunk `i` is absolute row
-/// `py = y0 + i`, so `out[(py - y0) * width + px]` stays row-major and
-/// bit-identical to a serial walk — parallelism is invisible in the output.
-/// Natively this uses rayon's OS-thread pool; in the browser the worker first
-/// stands up a `wasm-bindgen-rayon` thread pool (Slice 7C) that backs the same
-/// `par_iter`.
+/// [`fill_pixels`] runs the rows in parallel.
 fn fill_escape_time(
     viewport: &Viewport,
     max_iter: u32,
     kind: FractalKind,
     y0: u32,
     columns: Range<usize>,
+    which: Fill,
     out: &mut [f32],
 ) {
-    let width = viewport.width as usize;
+    let width = viewport.width;
     // Dispatch on `kind` once, outside the parallel map, so the hot
     // closure carries a single escape-time rule per frame — the same
     // branch-hoist the serial nested loops relied on.
     match kind {
-        FractalKind::Mandelbrot => out.par_chunks_mut(width).enumerate().for_each(|(i, row)| {
-            let py = y0 + i as u32;
-            for (px, slot) in row[columns.clone()].iter_mut().enumerate() {
-                let px = columns.start + px;
-                let c = viewport.pixel_to_complex(px as u32, py);
-                // O(1) interior cull: the cardioid/bulb pixels are the bulk of
-                // the set's area and resolve to the same NaN sentinel the full
-                // loop would return (see `in_main_cardioid_or_bulb`).
-                *slot = if in_main_cardioid_or_bulb(c) {
-                    f32::NAN
-                } else {
-                    escape_time(ORIGIN, c, max_iter)
-                };
+        FractalKind::Mandelbrot => fill_pixels(width, y0, columns, which, out, |px, py| {
+            let c = viewport.pixel_to_complex(px, py);
+            // O(1) interior cull: the cardioid/bulb pixels are the bulk of
+            // the set's area and resolve to the same NaN sentinel the full
+            // loop would return (see `in_main_cardioid_or_bulb`).
+            if in_main_cardioid_or_bulb(c) {
+                f32::NAN
+            } else {
+                escape_time(ORIGIN, c, max_iter)
             }
         }),
-        FractalKind::Julia { c } => out.par_chunks_mut(width).enumerate().for_each(|(i, row)| {
-            let py = y0 + i as u32;
-            for (px, slot) in row[columns.clone()].iter_mut().enumerate() {
-                let px = columns.start + px;
-                *slot = escape_time(viewport.pixel_to_complex(px as u32, py), c, max_iter);
-            }
+        FractalKind::Julia { c } => fill_pixels(width, y0, columns, which, out, |px, py| {
+            escape_time(viewport.pixel_to_complex(px, py), c, max_iter)
         }),
     }
 }
@@ -322,40 +405,32 @@ fn fill_distance_estimate(
     kind: FractalKind,
     y0: u32,
     columns: Range<usize>,
+    which: Fill,
     out: &mut [f32],
 ) {
-    let width = viewport.width as usize;
+    let width = viewport.width;
     // Plane → pixel units. Hoisted out of the per-pixel closure; the
     // scale depends only on `zoom` (ADR-0011), constant across the frame.
     let scale = viewport.pixel_scale();
-    // Same in-place, row-chunked fan-out as `fill_escape_time` (P4 #80).
     match kind {
-        FractalKind::Mandelbrot => out.par_chunks_mut(width).enumerate().for_each(|(i, row)| {
-            let py = y0 + i as u32;
-            for (px, slot) in row[columns.clone()].iter_mut().enumerate() {
-                let px = columns.start + px;
-                let c = viewport.pixel_to_complex(px as u32, py);
-                // Same interior cull as the Escape Time path: an inside point's
-                // distance is the NaN sentinel, which the `f64::from(NaN) /
-                // scale` cast below would produce anyway — short-circuit it
-                // (ADR-0013 shares the sentinel, so the Field partition stays in
-                // lockstep).
-                *slot = if in_main_cardioid_or_bulb(c) {
-                    f32::NAN
-                } else {
-                    let d = escape_distance(ORIGIN, c, ORIGIN, ONE, max_iter);
-                    (f64::from(d) / scale) as f32
-                };
+        FractalKind::Mandelbrot => fill_pixels(width, y0, columns, which, out, |px, py| {
+            let c = viewport.pixel_to_complex(px, py);
+            // Same interior cull as the Escape Time path: an inside point's
+            // distance is the NaN sentinel, which the `f64::from(NaN) /
+            // scale` cast below would produce anyway — short-circuit it
+            // (ADR-0013 shares the sentinel, so the Field partition stays in
+            // lockstep).
+            if in_main_cardioid_or_bulb(c) {
+                f32::NAN
+            } else {
+                let d = escape_distance(ORIGIN, c, ORIGIN, ONE, max_iter);
+                (f64::from(d) / scale) as f32
             }
         }),
-        FractalKind::Julia { c } => out.par_chunks_mut(width).enumerate().for_each(|(i, row)| {
-            let py = y0 + i as u32;
-            for (px, slot) in row[columns.clone()].iter_mut().enumerate() {
-                let px = columns.start + px;
-                let z0 = viewport.pixel_to_complex(px as u32, py);
-                let d = escape_distance(z0, c, ONE, ORIGIN, max_iter);
-                *slot = (f64::from(d) / scale) as f32;
-            }
+        FractalKind::Julia { c } => fill_pixels(width, y0, columns, which, out, |px, py| {
+            let z0 = viewport.pixel_to_complex(px, py);
+            let d = escape_distance(z0, c, ONE, ORIGIN, max_iter);
+            (f64::from(d) / scale) as f32
         }),
     }
 }
