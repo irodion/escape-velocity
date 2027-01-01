@@ -105,6 +105,26 @@ describe('runBench', () => {
     expect(samples).toEqual({ pan: [24] })
   })
 
+  it('times a raised max_iter from the frame at the lower one, which it computes untimed first', () => {
+    const { wasm, now, calls } = fakeWasm()
+    const raise = { ...VIEW, name: 'raise', raiseFrom: 64 }
+    const samples = runBench(wasm, { compute: [raise], rounds: 1, budgetMs: 1, now })
+    expect(framesIn(calls).slice(-2)).toEqual([
+      'compute re=-0.5 40x24 it=64',
+      'compute re=-0.5 40x24 it=256',
+    ])
+    expect(samples).toEqual({ raise: [24] })
+  })
+
+  it('stops sampling a case for the round once the untimed frames cost too much', () => {
+    // Each sample of a cheap raise still pays for the full frame before it.
+    const { wasm, now } = fakeWasm()
+    const raise = { ...VIEW, name: 'raise', raiseFrom: 64 }
+    const options = { compute: [raise], rounds: 1, budgetMs: 1000, now }
+    // 24 ms of setup a sample: the third one passes 50 ms.
+    expect(runBench(wasm, { ...options, setupBudgetMs: 50 })).toEqual({ raise: [24, 24, 24] })
+  })
+
   it('samples a short case again until it has used its time budget for the round', () => {
     const { wasm, now } = fakeWasm()
     const long = { ...VIEW, name: 'long', height: 120 }

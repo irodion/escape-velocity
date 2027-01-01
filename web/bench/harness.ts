@@ -28,6 +28,11 @@ export interface ComputeCase {
    * frame, computed over the unpanned one: the shift and the exposed strips.
    */
   readonly panBy?: { readonly dx: number; readonly dy: number }
+  /**
+   * A lower `maxIter` to raise the view from. The case then times only the
+   * raised frame, computed over the one at `raiseFrom`.
+   */
+  readonly raiseFrom?: number
 }
 
 export interface BenchOptions {
@@ -42,6 +47,12 @@ export interface BenchOptions {
   readonly rounds: number
   /** Sample a case in each round until its samples add up to this long. */
   readonly budgetMs: number
+  /**
+   * Also stop sampling a case in a round once the untimed frames before its
+   * samples add up to this long: a pan or a raise can take a thousandth of the
+   * time of the full frame it starts from. No limit by default.
+   */
+  readonly setupBudgetMs?: number
   /** The clock; tests replace it. */
   readonly now?: () => number
 }
@@ -61,17 +72,18 @@ const PALETTE = paletteEnum('viridis')
 
 export function runBench(wasm: BenchWasm, options: BenchOptions): Samples {
   const now = options.now ?? (() => performance.now())
+  const setupBudgetMs = options.setupBudgetMs ?? Number.POSITIVE_INFINITY
   let samples: Samples = {}
   for (let round = 0; round <= options.rounds; round += 1) {
     // Round 0 is a warm-up: it runs while the engine still optimises the WASM
     // and the buffers' memory is touched for the first time. Drop its samples.
     if (round === 1) samples = {}
     for (const view of options.compute) {
-      const before = view.panBy ? { ...view, panBy: undefined } : { ...view, ...DECOY }
-      sample(view.name, () => {
-        timeFrame(wasm, before, now)
-        return timeFrame(wasm, view, now)
-      })
+      const before = frameBefore(view)
+      sample(view.name, () => ({
+        setupMs: timeFrame(wasm, before, now),
+        ms: timeFrame(wasm, view, now),
+      }))
     }
     if (options.colour) {
       timeFrame(wasm, options.colour.frame, now)
@@ -80,23 +92,32 @@ export function runBench(wasm: BenchWasm, options: BenchOptions): Samples {
         sample(`colour ${name}`, () => {
           const start = now()
           wasm.colorize(PALETTE, mode)
-          return now() - start
+          return { setupMs: 0, ms: now() - start }
         })
       }
     }
   }
   return samples
 
-  /** Take samples of one case until they add up to the round's budget. */
-  function sample(name: string, takeMs: () => number): void {
+  /** Take samples of one case until they, or their setup, use up the round's budget. */
+  function sample(name: string, take: () => { setupMs: number; ms: number }): void {
     samples[name] ??= []
     let spentMs = 0
+    let setupSpentMs = 0
     do {
-      const ms = takeMs()
+      const { setupMs, ms } = take()
       samples[name].push(ms)
       spentMs += ms
-    } while (spentMs < options.budgetMs)
+      setupSpentMs += setupMs
+    } while (spentMs < options.budgetMs && setupSpentMs < setupBudgetMs)
   }
+}
+
+/** The frame to compute, untimed, before each sample of `view`. */
+function frameBefore(view: ComputeCase): ComputeCase {
+  if (view.panBy) return { ...view, panBy: undefined }
+  if (view.raiseFrom !== undefined) return { ...view, maxIter: view.raiseFrom }
+  return { ...view, ...DECOY }
 }
 
 /** Compute one frame in the app's own bands, timing only the WASM calls. */

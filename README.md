@@ -179,8 +179,9 @@ pnpm fmt           # biome auto-fix (local convenience, not in CI)
 ## Benchmarks
 
 `web/bench/` times the WASM the app ships: `compute_band` on six views in both
-Fields, a short pan, and `colorize` on a 2.5M-pixel frame in every
-normalisation mode. (`cargo bench` times the kernels natively.) From `web/`:
+Fields, a short pan, a raised `max_iter`, and `colorize` on a 2.5M-pixel frame
+in every normalisation mode. (`cargo bench` times the kernels natively.) From
+`web/`:
 
 ```sh
 pnpm bench                          # in Node, one thread

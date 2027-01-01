@@ -23,22 +23,26 @@ const OPENING: View = {
   ...HD,
 }
 
+/**
+ * Almost every pixel escapes, after about a thousand iterations (the view of
+ * the E2E suite's deep pan test).
+ */
+const DEEP: View = {
+  name: 'deep',
+  ...MANDELBROT,
+  re: -0.743643887037151,
+  im: 0.13182590420533,
+  zoom: 2e8,
+  maxIter: 4096,
+  ...SMALL,
+}
+
 const VIEWS: readonly View[] = [
   OPENING,
   // Shallow: most pixels escape at once or are culled as cardioid or bulb.
   { name: 'whole set', ...MANDELBROT, re: -0.5, im: 0, zoom: 1, maxIter: 256, ...HD },
   { name: 'whole set 8192', ...MANDELBROT, re: -0.5, im: 0, zoom: 1, maxIter: 8192, ...SMALL },
-  // Almost every pixel escapes, after about a thousand iterations (the view
-  // of the E2E suite's deep pan test).
-  {
-    name: 'deep',
-    ...MANDELBROT,
-    re: -0.743643887037151,
-    im: 0.13182590420533,
-    zoom: 2e8,
-    maxIter: 4096,
-    ...SMALL,
-  },
+  DEEP,
   // Interior-heavy, and Julia has no cardioid or bulb to cull: this leans on
   // the periodicity check.
   {
@@ -74,6 +78,14 @@ export const CASES: Omit<BenchOptions, 'rounds' | 'now'> = {
     ),
     // A short drag: the kept pixels move and an L-shaped strip is computed.
     { ...OPENING, name: 'opening pan', field: 'escape-time', panBy: { dx: 32, dy: 16 } },
+    // `maxIter` up one stop of the slider: only the inside pixels can change.
+    ...(['escape-time', 'distance-estimate'] as const).flatMap((field): ComputeCase[] => {
+      const suffix = field === 'distance-estimate' ? ' DE' : ''
+      return [
+        { ...OPENING, name: `opening raise${suffix}`, field, maxIter: 320, raiseFrom: 256 },
+        { ...DEEP, name: `deep raise${suffix}`, field, maxIter: 5120, raiseFrom: 4096 },
+      ]
+    }),
   ],
   colour: {
     // The app's largest render buffer (`MAX_RENDER_PIXELS`, 2.5M pixels).
@@ -82,4 +94,5 @@ export const CASES: Omit<BenchOptions, 'rounds' | 'now'> = {
   },
   // Long enough for several samples a round of the shorter cases.
   budgetMs: 60,
+  setupBudgetMs: 500,
 }
