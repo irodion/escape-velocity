@@ -412,7 +412,6 @@ fn fill_distance_estimate(
     // Plane → pixel units. Hoisted out of the per-pixel closure; the
     // scale depends only on `zoom` (ADR-0011), constant across the frame.
     let scale = viewport.pixel_scale();
-    // Same in-place, row-chunked fan-out as `fill_escape_time` (P4 #80).
     match kind {
         FractalKind::Mandelbrot => fill_pixels(width, y0, columns, which, out, |px, py| {
             let c = viewport.pixel_to_complex(px, py);

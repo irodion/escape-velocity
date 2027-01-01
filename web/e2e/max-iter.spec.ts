@@ -2,6 +2,7 @@ import { expect, type Page, test } from '@playwright/test'
 import {
   boot,
   DEEP_HASH,
+  freshRgba,
   hashParam,
   START_HASH,
   settledRgba,
@@ -23,7 +24,7 @@ test.describe('raising the iterations', () => {
   // Small, so comparing raw pixels stays cheap.
   test.use({ viewport: { width: 480, height: 320 } })
 
-  test('paints what a fresh render of the view does', async ({ page, context }) => {
+  test('paints what a fresh render of the view does', async ({ page }) => {
     await boot(page, START_HASH)
     const low = await settledRgba(page)
     await raiseIterations(page)
@@ -31,10 +32,7 @@ test.describe('raising the iterations', () => {
     const raised = await settledRgba(page)
     expect(raised.equals(low), 'the raise changed nothing on screen').toBe(false)
 
-    // The same view, rendered from scratch in a page of its own.
-    const fresh = await context.newPage()
-    await boot(fresh, new URL(page.url()).hash)
-    const expected = await settledRgba(fresh)
+    const expected = await freshRgba(page)
     expect(raised.equals(expected), 'the raised frame differs from a fresh one').toBe(true)
   })
 })

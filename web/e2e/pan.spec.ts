@@ -2,6 +2,7 @@ import { expect, type Page, test } from '@playwright/test'
 import {
   boot,
   DEEP_HASH,
+  freshRgba,
   START_HASH,
   settledRgba,
   timeRenders,
@@ -21,7 +22,7 @@ test.describe('a pan', () => {
   // Small, so comparing raw pixels stays cheap.
   test.use({ viewport: { width: 480, height: 320 } })
 
-  test('matches a fresh render of the view it landed on (#170)', async ({ page, context }) => {
+  test('matches a fresh render of the view it landed on (#170)', async ({ page }) => {
     await boot(page, START_HASH)
     await waitForSettledFrame(page)
     const before = page.url()
@@ -31,10 +32,7 @@ test.describe('a pan', () => {
     await expect.poll(() => page.url()).not.toBe(before)
     const panned = await settledRgba(page)
 
-    // The same view, rendered from scratch in a page of its own.
-    const fresh = await context.newPage()
-    await boot(fresh, new URL(page.url()).hash)
-    const expected = await settledRgba(fresh)
+    const expected = await freshRgba(page)
 
     expect(panned.length).toBe(expected.length)
     let differing = 0

@@ -174,6 +174,13 @@ export async function settledRgba(page: Page): Promise<Buffer> {
   return Buffer.from(base64, 'base64')
 }
 
+/** What the page's view looks like rendered from scratch, in a page of its own. */
+export async function freshRgba(page: Page): Promise<Buffer> {
+  const fresh = await page.context().newPage()
+  await boot(fresh, new URL(page.url()).hash)
+  return settledRgba(fresh)
+}
+
 interface RenderTimer {
   /** When the worker was ready (the stage stopped being inert). */
   ready(): Promise<number>
