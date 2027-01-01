@@ -23,6 +23,8 @@
 //! - [`whole_pixel_shift`] / [`on_pixel_grid`] / [`shift_in_place`] — reuse a
 //!   frame's buffer after a whole-pixel pan, computing only the exposed
 //!   [`Region`]s (#170).
+//! - [`raise_rows_in_place`] — reuse a frame's buffer after `max_iter` rises,
+//!   computing only the pixels that were inside the set.
 //! - [`colorize`] — smooth-iteration buffer → RGBA8 pixels via a
 //!   [`Palette`] and a [`NormalizationMode`].
 
@@ -60,6 +62,6 @@ pub use frame_shift::{
 pub use palette::{NormalizationMode, Palette};
 pub use pipeline::{
     FrameColoring, ProbeSample, colorize, colorize_into, compute, compute_region_into,
-    compute_rows, compute_rows_into, probe_value,
+    compute_rows, compute_rows_into, probe_value, raise_rows_in_place,
 };
 pub use viewport::{MAX_ZOOM, MIN_ZOOM, Viewport};

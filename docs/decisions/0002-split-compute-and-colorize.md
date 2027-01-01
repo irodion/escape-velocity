@@ -95,3 +95,14 @@ and a chain of pans must stay on the pixel grid of the frame it started from
 a fresh sample however many pans it survives. Past that, at the deepest zooms,
 the frame is computed in full as before. A 20% pan at a
 deep view (`z = 2·10⁸`, `max_iter = 4096`) went from ~3.6 s to ~1 s.
+
+## Update — 2027-01-01
+
+Raising `max_iter` no longer invalidates the buffer either. A pixel that escaped
+within the old bound has the same value at any higher one, so when a new frame is
+the complete frame the buffer holds at a higher `max_iter`, with nothing else
+changed, its bands compute only the pixels inside the set
+(`fractal_core::raise_rows_in_place`). The result is bit-identical to a fresh
+frame, except that pixels carried by an earlier pan keep the 2% tolerance above.
+Lowering `max_iter` still computes the frame in full: a stored value doesn't say
+exactly at which step its orbit escaped.

@@ -744,7 +744,8 @@ const applySettings = (rawNext: Settings): void => {
     }
     case 'recompute':
       // Render-scale / maxIter / Julia-c / Field change — the iteration buffer
-      // is invalid. `rerender` re-derives the buffer dimensions and the
+      // doesn't hold this frame (the kernel itself reuses what it can when only
+      // maxIter rose). `rerender` re-derives the buffer dimensions and the
       // scale-compensated zoom and routes through `render`, never `recolorize`
       // (ADR-0013); the canvas backing store is resized when the frame paints.
       rerender()
